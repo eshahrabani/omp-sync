@@ -9,7 +9,7 @@ Prerequisites: omp on each machine; Tailscale signed into the **same tailnet use
 ### 1. Clone and install the plugin
 
 ```bash
-git clone <repo-url> ~/git/omp-sync
+git clone https://github.com/eshahrabani/omp-sync.git ~/git/omp-sync
 cd ~/git/omp-sync
 omp plugin link "$PWD"
 ```
