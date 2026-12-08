@@ -1,0 +1,10 @@
+{
+  "name": "omp-sync",
+  "version": "0.1.0",
+  "description": "Realtime, conflict-safe LAN/Tailscale sync for omp user data",
+  "type": "module",
+  "license": "MIT",
+  "omp": { "extensions": ["./src/extension.ts"] },
+  "scripts": { "test": "BUN_BE_BUN=1 omp test" },
+  "files": ["src", "README.md"]
+}
