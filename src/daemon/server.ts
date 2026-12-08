@@ -56,6 +56,7 @@ export interface ServerConnection {
 	nodeId: string | null;
 	nodeName: string | null;
 	roots: RootId[];
+	port: number | null;
 	remoteAddress: string;
 	send(msg: ServerMessage): void;
 	close(code?: number, reason?: string): void;
@@ -272,6 +273,7 @@ export class SyncServer {
 			nodeId: null,
 			nodeName: null,
 			roots: [],
+			port: null,
 			remoteAddress: ws.data.remoteAddress,
 			send: (msg) => {
 				try {
@@ -338,6 +340,7 @@ export class SyncServer {
 		state.conn.nodeId = hello.nodeId;
 		state.conn.nodeName = hello.nodeName;
 		state.conn.roots = hello.roots as RootId[];
+		state.conn.port = typeof hello.port === "number" ? hello.port : null;
 		state.conn.send({
 			type: "hello_ack",
 			protocol: PROTOCOL_VERSION,
@@ -346,6 +349,7 @@ export class SyncServer {
 			roots: this.opts.layout.roots.map((r) => r.id),
 			version: this.opts.version,
 			digests: this.rootDigests(),
+			port: this.bound?.port,
 		});
 		this.log("info", "peer_hello", { nodeId: hello.nodeId, name: hello.nodeName });
 		this.opts.onHello?.(state.conn);

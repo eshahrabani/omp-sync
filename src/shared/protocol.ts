@@ -17,7 +17,7 @@ export interface FileEntry {
 }
 
 export type ClientMessage =
-	| { type: "hello"; protocol: 1; nodeId: string; nodeName: string; roots: RootId[]; token?: string; version: string }
+	| { type: "hello"; protocol: 1; nodeId: string; nodeName: string; roots: RootId[]; token?: string; version: string; port?: number }
 	| { type: "manifest_digest"; roots: Record<string, string> }
 	| { type: "change"; entry: FileEntry; appendOnly: boolean; baseSize: number | null }
 	| { type: "merge"; entry: FileEntry; parents: string[] }
@@ -27,7 +27,16 @@ export type ClientMessage =
 	| { type: "ping" };
 
 export type ServerMessage =
-	| { type: "hello_ack"; protocol: 1; nodeId: string; nodeName: string; roots: RootId[]; version: string; digests: Record<string, string> }
+	| {
+			type: "hello_ack";
+			protocol: 1;
+			nodeId: string;
+			nodeName: string;
+			roots: RootId[];
+			version: string;
+			digests: Record<string, string>;
+			port?: number;
+	  }
 	| { type: "manifest_digest"; roots: Record<string, string> }
 	| { type: "change"; entry: FileEntry; appendOnly: boolean; baseSize: number | null }
 	| { type: "merge"; entry: FileEntry; parents: string[] }
@@ -73,6 +82,7 @@ function hasHello(msg: Record<string, unknown>, ack: boolean): boolean {
 		isStringArray(msg.roots) &&
 		msg.roots.every((r) => isRootId(r)) &&
 		typeof msg.version === "string" &&
+		(msg.port === undefined || (typeof msg.port === "number" && Number.isInteger(msg.port) && msg.port >= 1 && msg.port <= 65535)) &&
 		(!ack || isRecord(msg.digests))
 	);
 }

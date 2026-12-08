@@ -70,6 +70,7 @@ function splitHostPort(value: string, defaultPort: number): { host: string; port
 		host = h;
 		port = Number(p);
 	}
+	if (port === 0) port = defaultPort;
 	if (!Number.isInteger(port) || port < 1 || port > 65535 || host === "") return null;
 	return { host, port };
 }
@@ -261,7 +262,9 @@ export class PeerManager {
 			conn.close(4007, "ignored");
 			return;
 		}
-		const knownAddress = this.addressByNode.get(nodeId) ?? formatAddress(conn.remoteAddress, this.opts.config.port);
+		const knownAddress =
+			this.addressByNode.get(nodeId) ??
+			formatAddress(conn.remoteAddress, conn.port ?? (this.opts.config.port !== 0 ? this.opts.config.port : 38471));
 		const existing = this.peersByNode.get(nodeId);
 		if (existing) {
 			// Deterministic winner: the connection initiated by the smaller node id.
@@ -406,6 +409,7 @@ export class PeerManager {
 					roots: this.opts.roots ?? ["config", "data"],
 					token: this.opts.token ?? undefined,
 					version: this.opts.version,
+					port: this.opts.server.address?.port,
 				}),
 			);
 		};
@@ -467,7 +471,11 @@ export class PeerManager {
 		};
 	}
 
-	private acceptOutbound(ws: WsClient, address: string, ack: { nodeId: string; nodeName: string }): void {
+	private acceptOutbound(ws: WsClient, address: string, ack: { nodeId: string; nodeName: string; port?: number }): void {
+		if (ack.port !== undefined) {
+			const host = splitHostPort(address, ack.port)?.host ?? address;
+			address = formatAddress(host, ack.port);
+		}
 		if (ack.nodeId === this.opts.nodeId) {
 			ws.close(4004, "self connection");
 			return;

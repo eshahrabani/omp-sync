@@ -8,6 +8,17 @@ import { createExcludeMatcher } from "./shared/exclude";
 import { type Layout, resolveLayout, type RootId, safeRelPath } from "./shared/paths";
 import { isIgnoredPeer } from "./daemon/peers";
 import { normalizeIp, Tailscale } from "./daemon/tailscale";
+import {
+	dashboardActionForInput,
+	dashboardStatusLine,
+	dashboardWidget,
+	renderDashboard,
+	type DashboardConflict,
+	type DashboardPanel,
+	type DashboardPeer,
+	type DashboardSnapshot,
+	type DashboardTheme,
+} from "./ui/dashboard";
 import { scanForSecretFields } from "./shared/secret-scan";
 import { VERSION } from "./shared/version";
 
@@ -57,6 +68,17 @@ interface SyncContext {
 		select?(title: string, options: string[]): Promise<string | undefined>;
 		confirm?(title: string, message: string): Promise<boolean>;
 		input?(title: string, placeholder?: string): Promise<string | undefined>;
+		setStatus?(key: string, text: string | undefined): void;
+		setWidget?(key: string, content: readonly string[] | undefined): void;
+		custom?<T>(
+			factory: (
+				ui: { requestRender(): void; size(): { columns: number; rows: number } },
+				theme: DashboardTheme,
+				keybindings: unknown,
+				done: (result: T) => void,
+			) => unknown,
+			options?: { overlay?: boolean; fullscreen?: boolean; mouse?: "off" | "click" | "drag" | "any" },
+		): Promise<T>;
 	};
 	setTimeout(handler: () => void | Promise<void>, ms: number): unknown;
 	setInterval(handler: () => void | Promise<void>, ms: number): unknown;
@@ -72,6 +94,7 @@ interface DaemonStatusShape {
 	bind?: string;
 	peers?: { nodeId: string; name: string; address: string; connected: boolean; lastSeen: number; lastError: string | null }[];
 	sync?: { files: number; bytes: number; pending: number; applied: number; conflicts: number };
+	history?: { key: string; digest: string; rows: number }[];
 	lastError?: string | null;
 }
 
@@ -358,9 +381,27 @@ export function unignorePeerConfig(config: SyncConfig, peer: string): SyncConfig
 	return next;
 }
 
+export function effectivePort(config: SyncConfig, live: DaemonStatusShape | null): number {
+	if (config.port > 0) return config.port;
+	const bound = live?.bind ? Number(live.bind.slice(live.bind.lastIndexOf(":") + 1)) : 0;
+	return Number.isInteger(bound) && bound > 0 ? bound : 38471;
+}
+
+export function persistentPort(config: SyncConfig): number {
+	return config.port > 0 ? config.port : 38471;
+}
+
+/** Rewrite test-era `host:0` peers to the stable port before persisting. */
+export function repairPeerPorts(config: SyncConfig, port: number): SyncConfig {
+	const next = cloneConfig(config);
+	next.peers = next.peers.map((peer) => peer.replace(/:0$/, `:${port}`));
+	next.ignorePeers = next.ignorePeers.map((peer) => peer.replace(/:0$/, `:${port}`));
+	return next;
+}
+
 export function buildSetupConfig(base: SyncConfig, answers: SetupAnswers): SyncConfig {
 	const next = cloneConfig(base);
-	next.port = answers.port;
+	next.port = Number.isInteger(answers.port) && answers.port > 0 ? answers.port : persistentPort(base);
 	next.autostart = answers.autostart;
 	next.syncHistory = answers.syncHistory;
 	if (answers.mode === "tailscale") {
@@ -408,14 +449,17 @@ async function mutateConfig(ctx: SyncContext, layout: Layout, mutate: (config: S
 		notify(ctx, `omp-sync: ${loaded.error}`, "warning");
 		return null;
 	}
-	const next = mutate(cloneConfig(loaded.config));
+	const live = await queryDaemon(layout);
+	const port = persistentPort(loaded.config);
+	let next = mutate(cloneConfig(loaded.config));
+	if (next.port <= 0) next.port = port;
+	next = repairPeerPorts(next, next.port);
 	try {
 		saveConfig(layout.stateDir, next);
 	} catch (err) {
 		notify(ctx, `omp-sync: config save failed: ${String(err)}`, "error");
 		return null;
 	}
-	const live = await queryDaemon(layout);
 	if (live) {
 		const response = await control(layout, { op: "reload" });
 		if (!response?.ok) notify(ctx, `omp-sync: reload failed: ${response?.error ?? "daemon unreachable"}`, "warning");
@@ -442,7 +486,8 @@ async function pairPayload(layout: Layout, config: SyncConfig): Promise<string |
 	} catch {
 		// Keep the hostname fallback.
 	}
-	const payload = Buffer.from(JSON.stringify({ host, port: config.port, token })).toString("base64url");
+	const live = await queryDaemon(layout);
+	const payload = Buffer.from(JSON.stringify({ host, port: effectivePort(config, live), token })).toString("base64url");
 	return `omp-sync://${payload}`;
 }
 
@@ -459,7 +504,7 @@ function statusMatches(peers: DaemonStatusShape["peers"], alias: string): boolea
 async function machineRows(layout: Layout, config: SyncConfig): Promise<MachineRow[]> {
 	const live = await queryDaemon(layout);
 	const connected = live?.peers ?? [];
-	const discovered = await discoveredMachines(config.port);
+	const discovered = await discoveredMachines(persistentPort(config));
 	const rows: MachineRow[] = [];
 	const seen = new Set<string>();
 	for (const peer of config.peers) {
@@ -606,9 +651,11 @@ async function runSetup(ctx: SyncContext, layout: Layout): Promise<void> {
 	]);
 	if (!modeLabel || modeLabel === "Cancel") return;
 	const mode: SetupAnswers["mode"] = modeLabel.startsWith("Tailscale") ? "tailscale" : "token";
-	const portRaw = await askInput(ctx, "Daemon port", String(config.port));
-	const parsedPort = Number(portRaw);
-	const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : config.port;
+	const defaultPort = persistentPort(config);
+	const portRaw = await askInput(ctx, "Daemon port", String(defaultPort));
+	const trimmedPort = (portRaw ?? "").trim();
+	const parsedPort = trimmedPort === "" ? defaultPort : Number(trimmedPort);
+	const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : defaultPort;
 	let bind = "all";
 	if (mode === "token") {
 		const bindLabel = await askSelect(ctx, "Listen on", ["All interfaces (LAN/Tailscale)", "Loopback only"]);
@@ -618,9 +665,11 @@ async function runSetup(ctx: SyncContext, layout: Layout): Promise<void> {
 	const syncHistory = await askConfirm(ctx, "Sync prompt history across machines?", "", config.syncHistory);
 	let tokenFallback = true;
 	let next = buildSetupConfig(config, { mode, port, autostart, syncHistory, bind, tokenFallback });
+	next = repairPeerPorts(next, port);
 	if (mode === "tailscale") {
 		tokenFallback = await askConfirm(ctx, "Allow token fallback when Tailscale whois is unavailable?", "", true);
 		next = buildSetupConfig(config, { mode, port, autostart, syncHistory, bind, tokenFallback });
+		next = repairPeerPorts(next, port);
 		const discovered = await discoveredMachines(port);
 		const candidates = discovered.filter(
 			(machine) =>
@@ -666,9 +715,212 @@ async function runSetup(ctx: SyncContext, layout: Layout): Promise<void> {
 	if (payload) notify(ctx, `omp-sync pairing payload: ${payload}`, "info");
 }
 
+
+function formatLogLine(line: string): string {
+	try {
+		const parsed = JSON.parse(line) as Record<string, unknown>;
+		const ts = typeof parsed.ts === "string" ? parsed.ts.slice(11, 19) : "";
+		const level = typeof parsed.level === "string" ? parsed.level.toUpperCase() : "";
+		const event = typeof parsed.event === "string" ? parsed.event : "";
+		const details: string[] = [];
+		for (const [key, value] of Object.entries(parsed)) {
+			if (key === "ts" || key === "level" || key === "event") continue;
+			details.push(`${key}=${typeof value === "string" ? value : JSON.stringify(value)}`);
+		}
+		return [ts, level.padEnd(5), event, details.join(" ")].filter(Boolean).join(" ");
+	} catch {
+		return line;
+	}
+}
+
+async function collectDashboardSnapshot(layout: Layout): Promise<DashboardSnapshot> {
+	const loaded = loadConfig(layout.stateDir);
+	const config = loaded.config;
+	const live = await queryDaemon(layout, 500);
+	let conflictsList: DashboardConflict[] = [];
+	if (live) {
+		const response = await control(layout, { op: "conflicts" });
+		if (response?.ok && Array.isArray(response.data)) conflictsList = response.data as DashboardConflict[];
+	}
+	const peers: DashboardPeer[] = [];
+	const seen = new Set<string>();
+	for (const peer of live?.peers ?? []) {
+		const configured = config.peers.some((entry) => samePeer(entry, peer.address) || entry.toLowerCase() === peer.name.toLowerCase());
+		peers.push({
+			name: peer.name,
+			address: peer.address,
+			connected: peer.connected,
+			lastSeen: peer.lastSeen,
+			lastError: peer.lastError,
+			kind: configured ? "configured" : "auto",
+		});
+		seen.add(peer.address.toLowerCase());
+		seen.add(peer.name.toLowerCase());
+	}
+	for (const entry of config.peers) {
+		if (seen.has(entry.toLowerCase())) continue;
+		peers.push({ name: entry, address: entry, connected: false, lastSeen: 0, lastError: null, kind: "configured" });
+		seen.add(entry.toLowerCase());
+	}
+	for (const entry of config.ignorePeers) {
+		peers.push({ name: entry, address: entry, connected: false, lastSeen: 0, lastError: null, kind: "ignored" });
+	}
+	const sync = live?.sync ?? { files: 0, bytes: 0, pending: 0, applied: 0, conflicts: 0 };
+	return {
+		running: live !== null,
+		paused: live?.paused ?? false,
+		version: live?.daemonVersion ?? VERSION,
+		nodeId: live?.nodeId ?? "",
+		nodeName: live?.nodeName ?? os.hostname(),
+		auth: live?.auth ?? config.auth,
+		bind: live?.bind ?? "",
+		portZero: config.port === 0,
+		files: sync.files,
+		bytes: sync.bytes,
+		pending: sync.pending,
+		applied: sync.applied,
+		conflicts: sync.conflicts,
+		historyRows: (live?.history ?? []).reduce((sum, row) => sum + (row.rows ?? 0), 0),
+		lastError: live?.lastError ?? loaded.error,
+		peers,
+		conflictsList,
+		logLines: tailLog(layout, 40).map(formatLogLine),
+	};
+}
+
+async function openDashboard(ctx: SyncContext, layout: Layout): Promise<void> {
+	if (ctx.mode !== "tui" || !ctx.ui.custom) {
+		const live = await queryDaemon(layout);
+		notify(ctx, `${summarize(live)}; dashboard needs the interactive TUI`, "info");
+		return;
+	}
+	let action: string | undefined;
+	try {
+		action = await ctx.ui.custom<string | undefined>(async (ui, theme, _keybindings, done) => {
+			let snapshot = await collectDashboardSnapshot(layout);
+			let panel: DashboardPanel = "main";
+			let message = "";
+			let busy = false;
+			let closed = false;
+			const finish = (result: string | undefined) => {
+				if (closed) return;
+				closed = true;
+				clearInterval(timer);
+				done(result);
+			};
+			const refresh = async () => {
+				if (closed) return;
+				try {
+					snapshot = await collectDashboardSnapshot(layout);
+				} catch {
+					// Keep the last snapshot.
+				}
+				ui.requestRender();
+			};
+			const act = async (label: string, run: () => Promise<void>) => {
+				if (busy) return;
+				busy = true;
+				message = label;
+				ui.requestRender();
+				try {
+					await run();
+				} catch (err) {
+					message = err instanceof Error ? err.message : String(err);
+				} finally {
+					busy = false;
+					await refresh();
+				}
+			};
+			const timer = setInterval(() => void refresh(), 2000);
+			return {
+				render(width: number): string[] {
+					return renderDashboard({ snapshot, width, theme, panel, message, busy });
+				},
+				handleInput(data: string): void {
+					const action = dashboardActionForInput(data);
+					if (!action) return;
+					switch (action) {
+						case "close":
+							finish(undefined);
+							return;
+						case "setup":
+						case "add":
+						case "remove":
+							finish(action);
+							return;
+						case "refresh":
+							void refresh();
+							return;
+						case "conflicts":
+							panel = panel === "conflicts" ? "main" : "conflicts";
+							ui.requestRender();
+							return;
+						case "logs":
+							panel = panel === "logs" ? "main" : "logs";
+							ui.requestRender();
+							return;
+						case "sync-now":
+							void act("Requesting an immediate sync…", async () => {
+								const response = await control(layout, { op: "sync_now" });
+								message = response?.ok ? `Scanned ${(response.data as { files?: number })?.files ?? 0} files` : response?.error ?? "sync failed";
+							});
+							return;
+						case "toggle":
+							void act(snapshot.running ? "Stopping the daemon…" : "Starting the daemon…", async () => {
+								if (snapshot.running) {
+									await control(layout, { op: "stop" });
+									await waitUntilDown(layout, 2000);
+									message = "Daemon stopped";
+								} else {
+									const live = await ensureDaemon(ctx, layout, true);
+									message = live ? "Daemon started" : "Failed to start the daemon";
+								}
+							});
+							return;
+						default:
+							return;
+					}
+				},
+				dispose(): void {
+					closed = true;
+					clearInterval(timer);
+				},
+			};
+		}, { overlay: true, fullscreen: true });
+	} catch (err) {
+		notify(ctx, `omp-sync: dashboard unavailable: ${err instanceof Error ? err.message : String(err)}`, "warning");
+		return;
+	}
+	if (action === "setup") await runSetup(ctx, layout);
+	else if (action === "add") await addMachine(ctx, layout, "");
+	else if (action === "remove") await removeMachine(ctx, layout, "");
+}
+
+function startStatusIndicators(ctx: SyncContext, layout: Layout): unknown | null {
+	if (ctx.mode !== "tui" || (!ctx.ui.setStatus && !ctx.ui.setWidget)) return null;
+	let lastStatus: string | undefined;
+	let lastWidget: string | undefined;
+	const update = async () => {
+		const snapshot = await collectDashboardSnapshot(layout);
+		const status = dashboardStatusLine(snapshot);
+		if (status !== lastStatus) {
+			lastStatus = status;
+			ctx.ui.setStatus?.("omp-sync", status);
+		}
+		const widgetLines = dashboardWidget(snapshot) ?? undefined;
+		const widgetKey = widgetLines ? JSON.stringify(widgetLines) : undefined;
+		if (widgetKey !== lastWidget) {
+			lastWidget = widgetKey;
+			ctx.ui.setWidget?.("omp-sync", widgetLines);
+		}
+	};
+	void update();
+	return ctx.setInterval(() => void update(), 5000);
+}
+
 function usage(): string {
 	return [
-		"/sync [status]",
+		"/sync [status] | /sync ui (interactive dashboard)",
 		"/sync setup (interactive config wizard)",
 		"/sync add [host[:port]] | /sync remove [host[:port]]",
 		"/sync machines | /sync peers",
@@ -698,7 +950,13 @@ async function runCommand(ctx: SyncContext, args: string): Promise<void> {
 
 	switch (sub) {
 		case "status":
-			await status();
+			if (raw === "" && ctx.mode === "tui" && ctx.ui.custom) await openDashboard(ctx, layout);
+			else await status();
+			return;
+		case "ui":
+		case "dashboard":
+		case "tui":
+			await openDashboard(ctx, layout);
 			return;
 		case "setup":
 		case "wizard":
@@ -893,6 +1151,8 @@ export default function ompSyncExtension(pi: SyncPi): void {
 		} else {
 			void report();
 		}
+		const indicator = startStatusIndicators(ctx, layout);
+		if (indicator) timers.push(indicator);
 	});
 
 	pi.on("input", async (event, ctx) => {
@@ -907,6 +1167,8 @@ export default function ompSyncExtension(pi: SyncPi): void {
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (ctx.agent?.kind !== "main") return;
+		ctx.ui.setStatus?.("omp-sync", undefined);
+		ctx.ui.setWidget?.("omp-sync", undefined);
 		for (const timer of timers) {
 			try {
 				ctx.clearTimer(timer);

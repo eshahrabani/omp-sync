@@ -34,6 +34,8 @@ describe("protocol messages", () => {
 		};
 		const parsed = parseClientMessage(JSON.parse(JSON.stringify(hello)));
 		expect(parsed).toEqual(hello);
+		const withPort = { ...hello, port: 38471 };
+		expect(parseClientMessage(withPort)).toEqual(withPort);
 	});
 
 	test("rejects bad hellos", () => {
@@ -42,6 +44,8 @@ describe("protocol messages", () => {
 		expect(parseClientMessage({ ...base, nodeId: "" })).toBeNull();
 		expect(parseClientMessage({ ...base, roots: ["nope"] })).toBeNull();
 		expect(parseClientMessage({ ...base, roots: "config" })).toBeNull();
+		expect(parseClientMessage({ ...base, port: 0 })).toBeNull();
+		expect(parseClientMessage({ ...base, port: 70000 })).toBeNull();
 	});
 
 	test("validates change entries", () => {

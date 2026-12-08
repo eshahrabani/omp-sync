@@ -336,19 +336,20 @@ describe("WebSocket handshake", () => {
 		const h = await harness({ onClose: () => closed.resolve() });
 		try {
 			const url = `ws://127.0.0.1:${h.server.address?.port}/events?token=${h.token}`;
-			const ack = await new Promise<{ type: string; nodeId: string }>((resolve, reject) => {
+			const ack = await new Promise<{ type: string; nodeId: string; port?: number }>((resolve, reject) => {
 				const ws = new WebSocket(url);
 				ws.onopen = () => {
 					ws.send(JSON.stringify({ type: "hello", protocol: 1, nodeId: "peer", nodeName: "p", roots: ["config"], version: "0.1.0" }));
 				};
 				ws.onmessage = (event) => {
-					resolve(JSON.parse(String(event.data)) as { type: string; nodeId: string });
+					resolve(JSON.parse(String(event.data)) as { type: string; nodeId: string; port?: number });
 					ws.close();
 				};
 				ws.onerror = () => reject(new Error("ws error"));
 			});
 			expect(ack.type).toBe("hello_ack");
 			expect(ack.nodeId).toBe("n1");
+			expect(ack.port).toBe(h.server.address?.port);
 			await closed.promise;
 			expect(h.server.listConnections().length).toBe(0);
 		} finally {

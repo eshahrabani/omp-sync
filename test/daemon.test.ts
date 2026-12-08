@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { controlEndpoint, requestControl } from "../src/daemon/control";
 import { readStatus } from "../src/daemon/status";
+import { VERSION } from "../src/shared/version";
 
 const MAIN = path.resolve(import.meta.dir, "..", "src", "daemon", "main.ts");
 const TEST_TIMEOUT = 60_000;
@@ -43,6 +44,8 @@ function spawnDaemon(root: string, extra: string[] = [], token = "test-token"): 
 			`data=${root}`,
 			"--token",
 			token,
+			"--port",
+			"0",
 			...extra,
 		],
 		{ env: { ...process.env, BUN_BE_BUN: "1" }, stdio: "ignore" },
@@ -98,7 +101,7 @@ describe("daemon lifecycle", () => {
 			try {
 				const live = await waitFor(() => status(root));
 				expect(live.pid).toBe(first.pid as number);
-				expect(live.version).toBe("0.1.0");
+				expect(live.version).toBe(VERSION);
 				expect(live.bind).toMatch(/^127\.0\.0\.1:\d+$/);
 
 				const second = spawnDaemon(root);

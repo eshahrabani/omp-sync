@@ -183,6 +183,15 @@ class Daemon {
 		const loaded = loadConfig(this.layout.stateDir);
 		this.lastError = loaded.error;
 		this.config = mergeConfig(loaded.config, flags);
+		if (flags.port === undefined && this.config.port === 0) {
+			// Port 0 is test-only; a mesh needs a stable, discoverable port.
+			this.config.port = 38471;
+			try {
+				saveConfig(this.layout.stateDir, this.config);
+			} catch {
+				// Status reports an unwritable state dir.
+			}
+		}
 		const fileToken = ensureToken(this.layout.stateDir);
 		this.token = flags.token ?? fileToken;
 		if (flags.token && flags.token !== fileToken) {

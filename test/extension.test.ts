@@ -5,9 +5,11 @@ import path from "node:path";
 import extension, {
 	addPeerConfig,
 	buildSetupConfig,
+	effectivePort,
 	parsePairPayload,
 	parseResolveArgs,
 	removePeerConfig,
+	repairPeerPorts,
 	resolveRunner,
 	runCommand,
 	samePeer,
@@ -19,6 +21,7 @@ import { VERSION } from "../src/shared/version";
 interface FakeContext {
 	agent: { kind: string };
 	hasUI?: boolean;
+	mode?: string;
 	ui: {
 		notify(message: string, type?: string): void;
 		select?(title: string, options: string[]): Promise<string | undefined>;
@@ -177,6 +180,36 @@ describe("extension registration", () => {
 	});
 });
 
+describe("dashboard routing", () => {
+	test("bare /sync opens the fullscreen dashboard in TUI mode", async () => {
+		const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sync-ext-dash-"));
+		const configRoot = path.join(home, ".omp");
+		const stateDir = path.join(configRoot, "sync");
+		saveConfig(stateDir, { ...defaultConfig(), autostart: false });
+		const originalEnv = process.env.PI_CONFIG_DIR;
+		process.env.PI_CONFIG_DIR = configRoot;
+		try {
+			const notifications: string[] = [];
+			const ctx = fakeContext(notifications);
+			ctx.mode = "tui";
+			let calls = 0;
+			let options: { overlay?: boolean; fullscreen?: boolean } | undefined;
+			ctx.ui.custom = async (_factory, opts) => {
+				calls += 1;
+				options = opts;
+				return undefined as never;
+			};
+			await runCommand(ctx, "");
+			expect(calls).toBe(1);
+			expect(options?.fullscreen).toBe(true);
+			expect(options?.overlay).toBe(true);
+		} finally {
+			if (originalEnv === undefined) delete process.env.PI_CONFIG_DIR;
+			else process.env.PI_CONFIG_DIR = originalEnv;
+		}
+	});
+});
+
 describe("machine config helpers", () => {
 	test("adds, removes, and unignores peers deterministically", () => {
 		const base = { ...defaultConfig(), peers: [], ignorePeers: ["100.64.0.9"] };
@@ -193,6 +226,16 @@ describe("machine config helpers", () => {
 		expect(blocked.ignorePeers).toContain("100.64.0.11");
 		expect(removePeerConfig(blocked, "100.64.0.11").ignorePeers).toEqual(["100.64.0.9"]);
 		expect(unignorePeerConfig(base, "100.64.0.9").ignorePeers).toEqual([]);
+	});
+
+	test("repairs ephemeral ports instead of persisting :0 peers", () => {
+		const base = { ...defaultConfig(), port: 0, peers: ["100.64.0.5:0", "[::1]:0", "host:123"], ignorePeers: ["100.64.0.9:0"] };
+		expect(effectivePort(base, null)).toBe(38471);
+		expect(effectivePort(base, { bind: "100.72.59.94:41234" } as never)).toBe(41234);
+		const repaired = repairPeerPorts(base, 38471);
+		expect(repaired.peers).toEqual(["100.64.0.5:38471", "[::1]:38471", "host:123"]);
+		expect(repaired.ignorePeers).toEqual(["100.64.0.9:38471"]);
+		expect(buildSetupConfig(base, { mode: "token", port: 0, autostart: true, syncHistory: true }).port).toBe(38471);
 	});
 
 	test("builds tailscale and token setup modes", () => {
@@ -236,6 +279,31 @@ describe("machine commands without a daemon", () => {
 			const config = loadConfig(stateDir).config;
 			expect(config.ignorePeers).not.toContain("100.64.0.10");
 			expect(config.peers).toEqual(["100.64.0.10"]);
+		} finally {
+			if (originalEnv === undefined) delete process.env.PI_CONFIG_DIR;
+			else process.env.PI_CONFIG_DIR = originalEnv;
+		}
+	});
+
+	test("the setup wizard keeps a fixed port when input is empty", async () => {
+		const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sync-ext-wizard-port-"));
+		const configRoot = path.join(home, ".omp");
+		const stateDir = path.join(configRoot, "sync");
+		saveConfig(stateDir, { ...defaultConfig(), autostart: false, port: 0, peers: ["100.64.0.5:0"] });
+		const originalEnv = process.env.PI_CONFIG_DIR;
+		process.env.PI_CONFIG_DIR = configRoot;
+		try {
+			const { pi, handlers } = fakePi();
+			extension(pi as never);
+			const ctx = scriptedContext([], {
+				select: ["Pairing token: LAN or manual pairing", "All interfaces (LAN/Tailscale)"],
+				input: [""],
+				confirm: [false, true],
+			});
+			await (handlers.get("input") ?? [])[0]({ type: "input", text: "/sync setup" }, ctx);
+			const config = loadConfig(stateDir).config;
+			expect(config.port).toBe(38471);
+			expect(config.peers).toEqual(["100.64.0.5:38471"]);
 		} finally {
 			if (originalEnv === undefined) delete process.env.PI_CONFIG_DIR;
 			else process.env.PI_CONFIG_DIR = originalEnv;

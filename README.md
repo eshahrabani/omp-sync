@@ -18,7 +18,7 @@ omp plugin link "$PWD"
 
 ```bash
 omp plugin list
-# ● omp-sync@0.1.0
+# ● omp-sync@0.2.0
 ```
 
 ### 2. Restart omp
@@ -34,6 +34,8 @@ Quit every omp session and start omp normally. Do **not** pass `--no-extensions`
 Choose **Tailscale** for zero-touch same-user discovery, or **token** for LAN/manual pairing. The wizard sets the port, bind mode, autostart, and history preference, and offers to pin machines it already sees.
 
 ### 4. Add your other machines
+
+Open `/sync` at any time to see the dashboard and live peer indicators.
 
 Repeat steps 1–3 on each machine. With Tailscale same-user auth, no peer list is needed: online machines connect automatically. Verify with:
 
@@ -126,7 +128,9 @@ Both roots are always represented. On a machine with a single `~/.omp` tree and 
 | Command | Behavior |
 | --- | --- |
 | `/sync setup` (or `wizard`/`init`) | Interactive wizard: Tailscale vs token mode, port, bind, autostart, history, pin discovered machines |
-| `/sync` or `/sync status` | Running/paused, node, auth/bind, connected peers, pending files, conflicts |
+| `/sync` | Opens the full-screen dashboard in the TUI, or prints a status summary elsewhere |
+| `/sync status` | One-line status summary |
+| `/sync ui` (or `dashboard`) | Open the full-screen dashboard explicitly |
 | `/sync add [host[:port]]` | Pin a machine; no argument opens the discovered-machine picker |
 | `/sync remove [host[:port]]` | Remove and block a machine; no argument opens a picker (select an ignored row to unblock) |
 | `/sync machines` | Configured, auto-discovered, connected, and ignored machines |
@@ -145,6 +149,37 @@ Both roots are always represented. On a machine with a single `~/.omp` tree and 
 | `/sync log [n]` | Tail the daemon log (default 20 lines) |
 
 The model can call the read-only `sync_status` tool to read the same status and open conflicts.
+
+## Dashboard
+
+In an interactive terminal, run `/sync` (or `/sync ui`) to open a full-screen dashboard with live status indicators:
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ omp-sync  0.2.0   ● RUNNING                                  │
+│ elan-desktop-omen  auto · 100.72.59.94:38471                  │
+│ FILES 18,140   DATA 1.8 GiB   PENDING 0   APPLIED 0          │
+│ CONFLICTS 0   HISTORY 1,144 rows                             │
+│ PEERS 1 connected / 2 known                                  │
+│ ● thinkpad  100.71.35.45:38471  connected · 3s ago           │
+└──────────────────────────────────────────────────────────────┘
+```
+
+Keys:
+
+| Key | Action |
+| --- | --- |
+| `s` | Start or stop the daemon |
+| `n` | Request an immediate sync |
+| `r` | Refresh |
+| `c` | Toggle the conflict panel |
+| `l` | Toggle the log panel |
+| `w` / `a` / `x` | Open setup / add machine / remove machine |
+| `q` or `Esc` | Close |
+
+While a session is open, the status line shows `sync ● N peers`, `sync ⚠ N conflicts`, or `sync ○ off`. A compact prompt widget appears only when the daemon is stopped, a fixed port is missing, conflicts are open, or the daemon reports an error.
+
+RPC, print, and headless modes cannot mount the dashboard; `/sync` prints the summary there. The dashboard needs the interactive TUI.
 
 ## Setup and machines
 
