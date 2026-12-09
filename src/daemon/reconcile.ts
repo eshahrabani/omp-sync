@@ -320,6 +320,15 @@ export class Reconciler {
 			ancestors: this.ancestorsUnion(local, remote),
 			hlc: winner.hlc,
 		};
+		const changed =
+			local.size !== merged.size ||
+			local.mtimeMs !== merged.mtimeMs ||
+			local.mode !== merged.mode ||
+			local.deleted !== merged.deleted ||
+			local.hlc !== merged.hlc ||
+			local.ancestors.length !== merged.ancestors.length ||
+			local.ancestors.some((hash, index) => hash !== merged.ancestors[index]);
+		if (!changed) return false;
 		if (winner === remote && !remote.deleted) {
 			const dir = rootDir(this.opts.layout.roots, root);
 			if (dir) {
@@ -744,7 +753,8 @@ export class Reconciler {
 		const bytes = await peer.fetchFile(entry);
 		if (!bytes) return null;
 		if (sha256Bytes(bytes) !== entry.hash) {
-			this.log("warn", "peer_bytes_hash_mismatch", { path: entry.path, hash: entry.hash });
+			// Active session files are appended while being served; retry later.
+			this.log(isSessionPath(entry.path) ? "debug" : "warn", "peer_bytes_hash_mismatch", { path: entry.path, hash: entry.hash });
 			return null;
 		}
 		return bytes;

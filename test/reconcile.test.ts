@@ -236,6 +236,21 @@ describe("Reconciler apply", () => {
 		}
 	});
 
+	test("re-applying identical content is a no-op and keeps local metadata", async () => {
+		const h = harness();
+		try {
+			const local = h.putLocal("agent/config.yml", "same\n", { mode: 0o644, hlc: formatHlc(9, 0, "n1") });
+			const remote = h.remote("agent/config.yml", "same\n", { mode: local.mode, hlc: local.hlc, mtimeMs: local.mtimeMs });
+			await h.reconciler.applyRemote(h.peer, remote, false, null);
+			expect(await h.reconciler.applyRemote(h.peer, remote, false, null)).toBe(false);
+			const entry = h.db.get("config", "agent/config.yml");
+			expect(entry?.ino).toBe(local.ino);
+			expect(entry?.hlc).toBe(local.hlc);
+		} finally {
+			h.db.close();
+		}
+	});
+
 	test("same content with a newer remote tombstone deletes, and a newer remote content resurrects", async () => {
 		const h = harness();
 		try {

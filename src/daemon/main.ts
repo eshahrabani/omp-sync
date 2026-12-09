@@ -167,6 +167,7 @@ class Daemon {
 	private shuttingDown = false;
 	private scanTimer: NodeJS.Timeout | null = null;
 	private statusTimer: NodeJS.Timeout | null = null;
+	private statusSoonTimer: NodeJS.Timeout | null = null;
 	private gcTimer: NodeJS.Timeout | null = null;
 	private bindTimer: NodeJS.Timeout | null = null;
 	private bindChecking = false;
@@ -421,8 +422,8 @@ class Daemon {
 
 	private handlePeerReady(peer: Peer): void {
 		peer.send({ type: "manifest_digest", roots: this.server?.rootDigests() ?? {} });
-		void this.reconcileWithPeer(peer);
-		void this.syncHistoryWithPeer(peer);
+		void this.reconcileWithPeer(peer).catch((err) => this.log.log("warn", "reconcile_failed", { path: null, error: String(err) }));
+		void this.syncHistoryWithPeer(peer).catch((err) => this.log.log("warn", "history_sync_failed", { error: String(err) }));
 		this.writeStatusSoon();
 	}
 
@@ -443,10 +444,12 @@ class Daemon {
 				void this.applyResolved(peer, msg.root, msg.path, msg.hash, msg.hlc);
 				break;
 			case "history_changed":
-				void this.handleHistoryChanged(peer, msg.key, msg.digest);
+				void this.handleHistoryChanged(peer, msg.key, msg.digest).catch((err) =>
+					this.log.log("warn", "history_changed_failed", { key: msg.key, error: String(err) }),
+				);
 				break;
 			case "manifest_digest":
-				void this.handleDigest(peer, msg.roots);
+				void this.handleDigest(peer, msg.roots).catch((err) => this.log.log("warn", "digest_failed", { error: String(err) }));
 				break;
 			default:
 				break;
@@ -780,6 +783,10 @@ class Daemon {
 	}
 
 	private writeStatusNow(): void {
+		if (this.statusSoonTimer) {
+			clearTimeout(this.statusSoonTimer);
+			this.statusSoonTimer = null;
+		}
 		try {
 			writeStatus(this.layout.stateDir, this.statusObject());
 		} catch (err) {
@@ -787,8 +794,14 @@ class Daemon {
 		}
 	}
 
+	/** Coalesce bursts of apply/progress events into one status write. */
 	private writeStatusSoon(): void {
-		this.writeStatusNow();
+		if (this.statusSoonTimer) return;
+		this.statusSoonTimer = setTimeout(() => {
+			this.statusSoonTimer = null;
+			this.writeStatusNow();
+		}, 150);
+		this.statusSoonTimer.unref?.();
 	}
 
 	private async reloadConfig(): Promise<{ ok: boolean; data?: unknown; error?: string }> {

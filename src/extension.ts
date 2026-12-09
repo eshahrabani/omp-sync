@@ -166,7 +166,7 @@ function sleep(ms: number): Promise<void> {
 	return promise;
 }
 
-async function queryDaemon(layout: Layout, timeoutMs = 700): Promise<DaemonStatusShape | null> {
+async function queryDaemon(layout: Layout, timeoutMs = 1500): Promise<DaemonStatusShape | null> {
 	const response = await requestControl(controlEndpoint(layout.stateDir, layout.configRoot), { id: `ext-${Date.now()}`, op: "status" }, timeoutMs);
 	return response?.ok ? (response.data as DaemonStatusShape) : null;
 }
@@ -841,7 +841,7 @@ function formatLogLine(line: string): string {
 async function collectDashboardSnapshot(layout: Layout): Promise<DashboardSnapshot> {
 	const loaded = loadConfig(layout.stateDir);
 	const config = loaded.config;
-	const live = await queryDaemon(layout, 500);
+	const live = await queryDaemon(layout, 1500);
 	let conflictsList: DashboardConflict[] = [];
 	if (live) {
 		const response = await control(layout, { op: "conflicts" });

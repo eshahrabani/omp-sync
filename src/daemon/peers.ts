@@ -35,6 +35,8 @@ interface OutboundState {
 	connecting: boolean;
 	timer: NodeJS.Timeout | null;
 	backoffMs: number;
+	/** A hello/hello_ack exchange has completed at least once for this address. */
+	ready: boolean;
 }
 
 export interface PeerManagerOptions {
@@ -353,6 +355,17 @@ export class PeerManager {
 		return null;
 	}
 
+	/** True when a live inbound link from this address already serves the peer. */
+	private hasInboundAddress(address: string): boolean {
+		const host = splitHostPort(address, this.opts.config.port)?.host ?? address;
+		for (const peer of this.peersByNode.values()) {
+			if (!peer.connected || peer.direction !== "in") continue;
+			const known = splitHostPort(peer.address, this.opts.config.port)?.host ?? peer.address;
+			if (known === host) return true;
+		}
+		return false;
+	}
+
 	private async connectSpec(spec: string): Promise<void> {
 		const ignore = this.opts.config.ignorePeers ?? [];
 		if (isIgnoredPeer(ignore, spec)) return;
@@ -369,9 +382,10 @@ export class PeerManager {
 	private connectAddress(address: string): void {
 		if (!this.running) return;
 		if (isIgnoredPeer(this.opts.config.ignorePeers ?? [], address)) return;
+		if (this.hasInboundAddress(address)) return;
 		let state = this.outbound.get(address);
 		if (!state) {
-			state = { ws: null, connecting: false, timer: null, backoffMs: 1000 };
+			state = { ws: null, connecting: false, timer: null, backoffMs: 1000, ready: false };
 			this.outbound.set(address, state);
 		}
 		if (state.ws || state.connecting || state.timer) return;
@@ -435,7 +449,7 @@ export class PeerManager {
 					ws.close(4006, "version mismatch");
 					return;
 				}
-				this.acceptOutbound(ws, address, ack);
+				this.acceptOutbound(ws, address, ack, state);
 				return;
 			}
 			const msg = parseServerMessage(raw);
@@ -452,7 +466,10 @@ export class PeerManager {
 			void this.opts.onMessage?.(peer, msg as ClientMessage);
 		};
 		ws.onerror = () => {
-			this.log("warn", "peer_ws_error", { address });
+			// Probing a same-tailnet machine that does not run omp-sync is normal;
+			// log one quiet line per backoff cycle and nothing once it reaches the cap.
+			if (!state.ready && state.backoffMs > 1000) return;
+			this.log(state.ready ? "warn" : "debug", "peer_ws_error", { address });
 		};
 		ws.onclose = () => {
 			clearTimeout(helloTimer);
@@ -471,7 +488,8 @@ export class PeerManager {
 		};
 	}
 
-	private acceptOutbound(ws: WsClient, address: string, ack: { nodeId: string; nodeName: string; port?: number }): void {
+	private acceptOutbound(ws: WsClient, address: string, ack: { nodeId: string; nodeName: string; port?: number }, state: OutboundState): void {
+		state.ready = true;
 		if (ack.port !== undefined) {
 			const host = splitHostPort(address, ack.port)?.host ?? address;
 			address = formatAddress(host, ack.port);
@@ -563,11 +581,11 @@ export class PeerManager {
 		return this.opts.token ? { authorization: `Bearer ${this.opts.token}` } : {};
 	}
 
-	private async httpGet(peer: Peer, pathAndQuery: string): Promise<Response | null> {
+	private async httpGet(peer: Peer, pathAndQuery: string, timeoutMs = 10_000): Promise<Response | null> {
 		try {
 			return await fetch(`http://${peer.address}${pathAndQuery}`, {
 				headers: this.httpHeaders(),
-				signal: AbortSignal.timeout(5000),
+				signal: AbortSignal.timeout(timeoutMs),
 			});
 		} catch (err) {
 			peer.lastError = String(err);
@@ -578,6 +596,16 @@ export class PeerManager {
 				lastSeen: peer.lastSeen,
 				lastError: peer.lastError,
 			});
+			return null;
+		}
+	}
+
+	private async responseBytes(peer: Peer, response: Response): Promise<Buffer | null> {
+		try {
+			return Buffer.from(await response.arrayBuffer());
+		} catch (err) {
+			peer.lastError = String(err);
+			this.db.upsertPeer({ nodeId: peer.nodeId, name: peer.name, address: peer.address, lastSeen: peer.lastSeen, lastError: peer.lastError });
 			return null;
 		}
 	}
@@ -597,22 +625,22 @@ export class PeerManager {
 
 	async fetchFile(peer: Peer, entry: FileEntry): Promise<Buffer | null> {
 		const query = `root=${encodeURIComponent(entry.root)}&path=${encodeURIComponent(entry.path)}&hash=${entry.hash}`;
-		const response = await this.httpGet(peer, `/file?${query}`);
+		const response = await this.httpGet(peer, `/file?${query}`, 60_000);
 		if (!response?.ok) return null;
-		return Buffer.from(await response.arrayBuffer());
+		return this.responseBytes(peer, response);
 	}
 
 	async fetchSuffix(peer: Peer, entry: FileEntry, from: number, to: number): Promise<Buffer | null> {
 		const query = `root=${encodeURIComponent(entry.root)}&path=${encodeURIComponent(entry.path)}&baseHash=${entry.hash}&from=${from}&to=${to}`;
-		const response = await this.httpGet(peer, `/file?${query}`);
+		const response = await this.httpGet(peer, `/file?${query}`, 60_000);
 		if (!response?.ok) return null;
-		return Buffer.from(await response.arrayBuffer());
+		return this.responseBytes(peer, response);
 	}
 
 	async fetchObject(peer: Peer, hash: string): Promise<Buffer | null> {
-		const response = await this.httpGet(peer, `/object?hash=${hash}`);
+		const response = await this.httpGet(peer, `/object?hash=${hash}`, 60_000);
 		if (!response?.ok) return null;
-		return Buffer.from(await response.arrayBuffer());
+		return this.responseBytes(peer, response);
 	}
 
 	async fetchHistoryKeys(peer: Peer): Promise<{ key: string; digest: string }[] | null> {
@@ -636,9 +664,10 @@ export class PeerManager {
 	}
 
 	async fetchHistoryExport(peer: Peer, key: string): Promise<Uint8Array | null> {
-		const response = await this.httpGet(peer, `/history/export?key=${encodeURIComponent(key)}`);
+		const response = await this.httpGet(peer, `/history/export?key=${encodeURIComponent(key)}`, 60_000);
 		if (!response?.ok) return null;
-		return new Uint8Array(await response.arrayBuffer());
+		const bytes = await this.responseBytes(peer, response);
+		return bytes ? new Uint8Array(bytes) : null;
 	}
 
 	peerForNode(nodeId: string): Peer | null {

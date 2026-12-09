@@ -72,6 +72,27 @@ describe("StateDb files", () => {
 		db.close();
 	});
 
+	test("applyRemote preserves the local inode", () => {
+		const dir = tmp();
+		const db = new StateDb(path.join(dir, "state.db"), { nodeId: "n1" });
+		const local = db.recordLocal(localEdit({ ino: "42" }));
+		db.applyRemote({
+			root: "config",
+			path: "agent/config.yml",
+			hash: "b".repeat(64),
+			size: 11,
+			mtimeMs: 2000,
+			mode: 0o600,
+			deleted: false,
+			ancestors: ["a".repeat(64)],
+			hlc: formatHlc(2, 0, "n2"),
+		});
+		const entry = db.get("config", "agent/config.yml");
+		expect(entry?.ino).toBe(local.ino);
+		expect(entry?.hash).toBe("b".repeat(64));
+		db.close();
+	});
+
 	test("stats count live files and open conflicts", () => {
 		const dir = tmp();
 		const db = new StateDb(path.join(dir, "state.db"), { nodeId: "n1" });

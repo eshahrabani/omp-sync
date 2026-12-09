@@ -308,7 +308,7 @@ export class StateDb {
 				`INSERT INTO files (root,path,hash,size,mtime_ms,ino,mode,deleted,ancestors,hlc,head_hash,tail_hash,conflict,updated_at)
 				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?)
 				 ON CONFLICT(root,path) DO UPDATE SET
-				   hash=excluded.hash, size=excluded.size, mtime_ms=excluded.mtime_ms, ino=excluded.ino,
+				   hash=excluded.hash, size=excluded.size, mtime_ms=excluded.mtime_ms, ino=COALESCE(excluded.ino, files.ino),
 				   mode=excluded.mode, deleted=excluded.deleted, ancestors=excluded.ancestors, hlc=excluded.hlc,
 				   head_hash=excluded.head_hash, tail_hash=excluded.tail_hash, updated_at=excluded.updated_at`,
 			)
