@@ -18,7 +18,7 @@ omp plugin link "$PWD"
 
 ```bash
 omp plugin list
-# ● omp-sync@0.2.0
+# ● omp-sync@0.2.1
 ```
 
 ### 2. Restart omp
@@ -156,7 +156,7 @@ In an interactive terminal, run `/sync` (or `/sync ui`) to open a full-screen da
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│ omp-sync  0.2.0   ● RUNNING                                  │
+│ omp-sync  0.2.1   ● RUNNING                                  │
 │ elan-desktop-omen  auto · 100.72.59.94:38471                  │
 │ FILES 18,140   DATA 1.8 GiB   PENDING 0   APPLIED 0          │
 │ CONFLICTS 0   HISTORY 1,144 rows                             │
@@ -176,6 +176,8 @@ Keys:
 | `l` | Toggle the log panel |
 | `w` / `a` / `x` | Open setup / add machine / remove machine |
 | `q` or `Esc` | Close |
+
+Machines discovered through Tailscale are shown by readable machine name (for example `Elan-Server` or `elan-thinkpad-z16`) instead of only a `100.x` IP. Existing address-only peers are upgraded automatically; names are stored in `peerNames` in `config.json` and never used for authentication.
 
 While a session is open, the status line shows `sync ● N peers`, `sync ⚠ N conflicts`, or `sync ○ off`. A compact prompt widget appears only when the daemon is stopped, a fixed port is missing, conflicts are open, or the daemon reports an error.
 

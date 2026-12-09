@@ -5,9 +5,12 @@ import path from "node:path";
 import extension, {
 	addPeerConfig,
 	buildSetupConfig,
+	configuredEntryForLive,
+	configuredEntryForMachine,
 	effectivePort,
 	parsePairPayload,
 	parseResolveArgs,
+	peerLabel,
 	removePeerConfig,
 	repairPeerPorts,
 	resolveRunner,
@@ -228,13 +231,38 @@ describe("machine config helpers", () => {
 		expect(unignorePeerConfig(base, "100.64.0.9").ignorePeers).toEqual([]);
 	});
 
+	test("stores and matches readable machine names", () => {
+		const entry = "100.64.0.9:38471";
+		let config = addPeerConfig(defaultConfig(), entry, "Elan-Server");
+		expect(config.peerNames).toEqual({ [entry]: "Elan-Server" });
+		expect(peerLabel(config, entry)).toBe("Elan-Server (100.64.0.9:38471)");
+		expect(addPeerConfig(config, "Elan-Server").peers).toEqual([entry]);
+		expect(configuredEntryForLive(config, { address: entry, name: "elan-server" })).toBe(entry);
+		expect(configuredEntryForMachine(config, { hostname: "Elan-Server", name: "elan-server", address: entry })).toBe(entry);
+		const repaired = repairPeerPorts(
+			{ ...config, peers: ["100.64.0.9:0"], peerNames: { "100.64.0.9:0": "Elan-Server" } },
+			38471,
+		);
+		expect(repaired.peerNames).toEqual({ [entry]: "Elan-Server" });
+		const removed = removePeerConfig(config, "Elan-Server");
+		expect(removed.peers).toEqual([]);
+		expect(removed.ignorePeers).toEqual([entry]);
+	});
+
 	test("repairs ephemeral ports instead of persisting :0 peers", () => {
-		const base = { ...defaultConfig(), port: 0, peers: ["100.64.0.5:0", "[::1]:0", "host:123"], ignorePeers: ["100.64.0.9:0"] };
+		const base = {
+			...defaultConfig(),
+			port: 0,
+			peers: ["100.64.0.5:0", "[::1]:0", "host:123"],
+			peerNames: { "100.64.0.5:0": "thinkpad" },
+			ignorePeers: ["100.64.0.9:0"],
+		};
 		expect(effectivePort(base, null)).toBe(38471);
 		expect(effectivePort(base, { bind: "100.72.59.94:41234" } as never)).toBe(41234);
 		const repaired = repairPeerPorts(base, 38471);
 		expect(repaired.peers).toEqual(["100.64.0.5:38471", "[::1]:38471", "host:123"]);
 		expect(repaired.ignorePeers).toEqual(["100.64.0.9:38471"]);
+		expect(repaired.peerNames).toEqual({ "100.64.0.5:38471": "thinkpad" });
 		expect(buildSetupConfig(base, { mode: "token", port: 0, autostart: true, syncHistory: true }).port).toBe(38471);
 	});
 

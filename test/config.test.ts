@@ -72,6 +72,7 @@ describe("config", () => {
 		expect(config.bind).toBe("0.0.0.0");
 		expect(normalizeConfig({ maxAncestors: 1 }).maxAncestors).toBe(4);
 		expect(normalizeConfig({ ignorePeers: [" host ", 3, ""] }).ignorePeers).toEqual(["host"]);
+		expect(normalizeConfig({ peerNames: { " a ": " Alice ", b: 3, "": "nobody" } }).peerNames).toEqual({ a: "Alice" });
 		expect(normalizeConfig(null)).toEqual(defaultConfig());
 	});
 });

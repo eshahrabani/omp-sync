@@ -55,7 +55,7 @@ export interface PeerManagerOptions {
 	heartbeatIntervalMs?: number;
 }
 
-function splitHostPort(value: string, defaultPort: number): { host: string; port: number } | null {
+export function splitHostPort(value: string, defaultPort: number): { host: string; port: number } | null {
 	let host = value.trim();
 	let port = defaultPort;
 	if (host === "") return null;

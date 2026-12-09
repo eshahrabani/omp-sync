@@ -1,6 +1,6 @@
 {
   "name": "omp-sync",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Realtime, conflict-safe LAN/Tailscale sync for omp user data",
   "type": "module",
   "license": "MIT",

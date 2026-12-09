@@ -6,7 +6,7 @@ import { ensureToken, loadConfig, saveConfig, type SyncConfig } from "./shared/c
 import { type ControlRequest, controlEndpoint, requestControl } from "./shared/control-client";
 import { createExcludeMatcher } from "./shared/exclude";
 import { type Layout, resolveLayout, type RootId, safeRelPath } from "./shared/paths";
-import { isIgnoredPeer } from "./daemon/peers";
+import { isIgnoredPeer, splitHostPort } from "./daemon/peers";
 import { normalizeIp, Tailscale } from "./daemon/tailscale";
 import {
 	dashboardActionForInput,
@@ -321,7 +321,10 @@ async function localDoctorChecks(layout: Layout, config: SyncConfig): Promise<st
 
 
 interface DiscoveredMachine {
+	/** Human-readable Tailscale hostname. */
 	hostname: string;
+	/** Stable short machine name suitable for connection specs. */
+	name: string;
 	address: string;
 	ip: string;
 }
@@ -338,18 +341,31 @@ export interface SetupAnswers {
 const discovery = new Tailscale();
 
 function cloneConfig(config: SyncConfig): SyncConfig {
-	return { ...config, peers: [...config.peers], ignorePeers: [...config.ignorePeers], exclude: [...config.exclude] };
+	return {
+		...config,
+		peers: [...config.peers],
+		peerNames: { ...config.peerNames },
+		ignorePeers: [...config.ignorePeers],
+		exclude: [...config.exclude],
+	};
 }
 
 export function samePeer(a: string, b: string): boolean {
 	return isIgnoredPeer([b], a) || isIgnoredPeer([a], b);
 }
 
-export function addPeerConfig(config: SyncConfig, peer: string): SyncConfig {
+export function addPeerConfig(config: SyncConfig, peer: string, displayName?: string): SyncConfig {
 	const next = cloneConfig(config);
 	const target = peer.trim();
 	if (target === "") return next;
-	if (!next.peers.includes(target)) next.peers.push(target);
+	const aliasEntry = Object.entries(next.peerNames).find(([, name]) => name.toLowerCase() === target.toLowerCase())?.[0];
+	const existing = aliasEntry ?? next.peers.find((entry) => samePeer(entry, target));
+	if (existing) {
+		if (displayName?.trim()) next.peerNames[existing] = displayName.trim();
+		return next;
+	}
+	next.peers.push(target);
+	if (displayName?.trim()) next.peerNames[target] = displayName.trim();
 	next.ignorePeers = next.ignorePeers.filter((entry) => !samePeer(entry, target));
 	return next;
 }
@@ -357,8 +373,10 @@ export function addPeerConfig(config: SyncConfig, peer: string): SyncConfig {
 /** Remove a configured peer, unignore an ignored one, or block a new machine. */
 export function removePeerConfig(config: SyncConfig, peer: string): SyncConfig {
 	const next = cloneConfig(config);
-	const target = peer.trim();
-	if (target === "") return next;
+	const requested = peer.trim();
+	if (requested === "") return next;
+	const aliasMatch = Object.entries(next.peerNames).find(([, name]) => name.toLowerCase() === requested.toLowerCase())?.[0];
+	const target = aliasMatch ?? requested;
 	const configured = next.peers.filter((entry) => samePeer(entry, target));
 	if (configured.length > 0) {
 		next.peers = next.peers.filter((entry) => !samePeer(entry, target));
@@ -396,6 +414,83 @@ export function repairPeerPorts(config: SyncConfig, port: number): SyncConfig {
 	const next = cloneConfig(config);
 	next.peers = next.peers.map((peer) => peer.replace(/:0$/, `:${port}`));
 	next.ignorePeers = next.ignorePeers.map((peer) => peer.replace(/:0$/, `:${port}`));
+	next.peerNames = Object.fromEntries(
+		Object.entries(next.peerNames).map(([peer, name]) => [peer.replace(/:0$/, `:${port}`), name]),
+	);
+	return next;
+}
+
+/** Readable display label for a configured peer, including its address when known. */
+export function peerLabel(config: SyncConfig, peer: string): string {
+	const name = config.peerNames[peer];
+	return name ? `${name} (${peer})` : peer;
+}
+
+/** Find the configured peer entry that corresponds to a live peer or machine. */
+export function configuredEntryForLive(
+	config: SyncConfig,
+	live: { address: string; name: string },
+): string | null {
+	const liveName = live.name.toLowerCase();
+	for (const entry of config.peers) {
+		if (samePeer(entry, live.address)) return entry;
+		const alias = config.peerNames[entry]?.toLowerCase();
+		if (alias && (alias === liveName || alias === live.address.toLowerCase())) return entry;
+		const parsed = splitHostPort(entry, config.port > 0 ? config.port : 38471);
+		const host = (parsed?.host ?? entry).toLowerCase();
+		if (host === liveName || host === live.address.toLowerCase()) return entry;
+	}
+	return null;
+}
+
+export function configuredEntryForMachine(
+	config: SyncConfig,
+	machine: { hostname: string; name: string; address: string },
+): string | null {
+	for (const entry of config.peers) {
+		if (samePeer(entry, machine.address)) return entry;
+		const alias = config.peerNames[entry]?.toLowerCase();
+		if (alias && (alias === machine.hostname.toLowerCase() || alias === machine.name.toLowerCase())) return entry;
+		const parsed = splitHostPort(entry, config.port > 0 ? config.port : 38471);
+		const host = (parsed?.host ?? entry).toLowerCase();
+		if (host === machine.hostname.toLowerCase() || host === machine.name.toLowerCase()) return entry;
+	}
+	return null;
+}
+
+async function resolvePeerAlias(config: SyncConfig, peer: string): Promise<string | null> {
+	const existing = config.peerNames[peer];
+	if (existing) return existing;
+	const parsed = splitHostPort(peer, config.port > 0 ? config.port : 38471);
+	if (!parsed) return null;
+	try {
+		const identity = await discovery.identityForHost(parsed.host);
+		return identity?.displayName ?? null;
+	} catch {
+		return null;
+	}
+}
+
+/** Fill missing display names for configured/ignored machines from Tailscale status. */
+async function ensurePeerAliases(layout: Layout): Promise<SyncConfig> {
+	const loaded = loadConfig(layout.stateDir);
+	if (loaded.error) return loaded.config;
+	const next = cloneConfig(loaded.config);
+	let changed = false;
+	for (const peer of [...next.peers, ...next.ignorePeers]) {
+		if (next.peerNames[peer]) continue;
+		const alias = await resolvePeerAlias(next, peer);
+		if (!alias) continue;
+		next.peerNames[peer] = alias;
+		changed = true;
+	}
+	if (changed) {
+		try {
+			saveConfig(layout.stateDir, next);
+		} catch {
+			// Display names are best-effort.
+		}
+	}
 	return next;
 }
 
@@ -495,10 +590,12 @@ interface MachineRow {
 	label: string;
 	kind: "configured" | "auto" | "ignored" | "discovered";
 	value: string;
+	name?: string;
 }
 
-function statusMatches(peers: DaemonStatusShape["peers"], alias: string): boolean {
-	return (peers ?? []).some((peer) => samePeer(peer.address, alias) || peer.name.toLowerCase() === alias.toLowerCase());
+function machineLabel(name: string, address: string): string {
+	if (!name) return address;
+	return name === address ? name : `${name} ${address}`;
 }
 
 async function machineRows(layout: Layout, config: SyncConfig): Promise<MachineRow[]> {
@@ -508,38 +605,47 @@ async function machineRows(layout: Layout, config: SyncConfig): Promise<MachineR
 	const rows: MachineRow[] = [];
 	const seen = new Set<string>();
 	for (const peer of config.peers) {
-		const match = connected.find((entry) => samePeer(entry.address, peer) || entry.name.toLowerCase() === peer.toLowerCase());
+		const match = connected.find((entry) => configuredEntryForLive(config, entry) === peer);
+		const alias = config.peerNames[peer] ?? "";
+		const name = match?.name ?? alias;
+		const address = match?.address ?? peer;
 		rows.push({
-			label: `${match?.name ?? peer} ${match?.address ?? peer} [configured${match?.connected ? ", connected" : ""}]`,
+			label: `${machineLabel(name, address)} [configured${match?.connected ? ", connected" : ""}]`,
 			kind: "configured",
 			value: peer,
+			name: name || undefined,
 		});
 		seen.add(peer);
+		seen.add(address);
 	}
 	for (const peer of connected) {
-		if (config.peers.some((entry) => samePeer(entry, peer.address) || entry.toLowerCase() === peer.name.toLowerCase())) continue;
+		if (configuredEntryForLive(config, peer)) continue;
 		if (isIgnoredPeer(config.ignorePeers, peer.address, peer.name)) continue;
 		if (seen.has(peer.address)) continue;
 		rows.push({
-			label: `${peer.name} ${peer.address} [auto-discovered${peer.connected ? ", connected" : ""}]`,
+			label: `${machineLabel(peer.name, peer.address)} [auto-discovered, connected]`,
 			kind: "auto",
 			value: peer.address,
+			name: peer.name,
 		});
 		seen.add(peer.address);
 	}
 	for (const machine of discovered) {
-		if (config.peers.some((entry) => samePeer(entry, machine.address) || entry.toLowerCase() === machine.hostname.toLowerCase())) continue;
+		if (configuredEntryForMachine(config, machine)) continue;
 		if (isIgnoredPeer(config.ignorePeers, machine.address, machine.hostname)) continue;
 		if (seen.has(machine.address)) continue;
+		const displayName = machine.hostname || machine.name;
 		rows.push({
-			label: `${machine.hostname} ${machine.address} [discovered]`,
+			label: `${machineLabel(displayName, machine.address)} [discovered]`,
 			kind: "discovered",
 			value: machine.address,
+			name: displayName,
 		});
 		seen.add(machine.address);
 	}
 	for (const entry of config.ignorePeers) {
-		rows.push({ label: `${entry} [ignored]`, kind: "ignored", value: entry });
+		const alias = config.peerNames[entry];
+		rows.push({ label: `${alias ? `${alias} (${entry})` : entry} [ignored]`, kind: "ignored", value: entry });
 	}
 	return rows;
 }
@@ -547,22 +653,28 @@ async function machineRows(layout: Layout, config: SyncConfig): Promise<MachineR
 async function addMachine(ctx: SyncContext, layout: Layout, raw: string): Promise<void> {
 	const target = raw.trim();
 	if (target !== "") {
-		const next = await mutateConfig(ctx, layout, (config) => addPeerConfig(config, target));
-		if (next) notify(ctx, `omp-sync: added ${target}; peers ${next.peers.length}`, "info");
+		const current = await ensurePeerAliases(layout);
+		const parsed = splitHostPort(target, persistentPort(current));
+		let alias: string | undefined;
+		if (parsed) {
+			try {
+				alias = (await discovery.identityForHost(parsed.host))?.displayName;
+			} catch {
+				// Keep the address-only label.
+			}
+		}
+		const next = await mutateConfig(ctx, layout, (config) => addPeerConfig(config, target, alias));
+		if (next) notify(ctx, `omp-sync: added ${alias ? `${alias} (${target})` : target}; peers ${next.peers.length}`, "info");
 		return;
 	}
-	const loaded = loadConfig(layout.stateDir);
-	if (loaded.error) {
-		notify(ctx, `omp-sync: ${loaded.error}`, "warning");
-		return;
-	}
-	const rows = (await machineRows(layout, loaded.config)).filter((row) => row.kind === "auto" || row.kind === "discovered");
+	const config = await ensurePeerAliases(layout);
+	const rows = (await machineRows(layout, config)).filter((row) => row.kind === "auto" || row.kind === "discovered");
 	if (rows.length === 0) {
 		notify(ctx, "omp-sync: no new machines discovered; use /sync add <host[:port]> or /sync pair", "info");
 		return;
 	}
 	if (ctx.hasUI === false || !ctx.ui.select) {
-		notify(ctx, `omp-sync: discovered ${rows.length}: ${rows.map((row) => row.value).join(", ")}; add one with /sync add <host[:port]>`, "info");
+		notify(ctx, `omp-sync: discovered ${rows.length}: ${rows.map((row) => row.label).join(", ")}; add one with /sync add <host[:port]>`, "info");
 		return;
 	}
 	for (;;) {
@@ -570,8 +682,8 @@ async function addMachine(ctx: SyncContext, layout: Layout, raw: string): Promis
 		if (!choice || choice === "Cancel") return;
 		const row = rows.find((entry) => entry.label === choice);
 		if (!row) return;
-		const next = await mutateConfig(ctx, layout, (config) => addPeerConfig(config, row.value));
-		if (next) notify(ctx, `omp-sync: added ${row.value}`, "info");
+		const next = await mutateConfig(ctx, layout, (config) => addPeerConfig(config, row.value, row.name));
+		if (next) notify(ctx, `omp-sync: added ${row.name ? `${row.name} (${row.value})` : row.value}`, "info");
 		if (!(await askConfirm(ctx, "Add another machine?", "", false))) return;
 	}
 }
@@ -579,22 +691,21 @@ async function addMachine(ctx: SyncContext, layout: Layout, raw: string): Promis
 async function removeMachine(ctx: SyncContext, layout: Layout, raw: string): Promise<void> {
 	const target = raw.trim();
 	if (target !== "") {
-		const before = loadConfig(layout.stateDir);
-		const wasConfigured = before.config.peers.some((entry) => samePeer(entry, target));
-		const wasIgnored = before.config.ignorePeers.some((entry) => samePeer(entry, target));
+		const before = await ensurePeerAliases(layout);
+		const aliasEntry = Object.entries(before.peerNames).find(([, name]) => name.toLowerCase() === target.toLowerCase())?.[0];
+		const effective = aliasEntry ?? target;
+		const wasConfigured = before.peers.some((entry) => samePeer(entry, effective));
+		const wasIgnored = before.ignorePeers.some((entry) => samePeer(entry, effective));
 		const next = await mutateConfig(ctx, layout, (config) => removePeerConfig(config, target));
 		if (!next) return;
-		if (wasConfigured) notify(ctx, `omp-sync: removed and blocked ${target}`, "info");
-		else if (wasIgnored) notify(ctx, `omp-sync: unblocked ${target}`, "info");
-		else notify(ctx, `omp-sync: blocked ${target} from auto-discovery`, "info");
+		const label = peerLabel(before, effective);
+		if (wasConfigured) notify(ctx, `omp-sync: removed and blocked ${label}`, "info");
+		else if (wasIgnored) notify(ctx, `omp-sync: unblocked ${label}`, "info");
+		else notify(ctx, `omp-sync: blocked ${label} from auto-discovery`, "info");
 		return;
 	}
-	const loaded = loadConfig(layout.stateDir);
-	if (loaded.error) {
-		notify(ctx, `omp-sync: ${loaded.error}`, "warning");
-		return;
-	}
-	const rows = await machineRows(layout, loaded.config);
+	const config = await ensurePeerAliases(layout);
+	const rows = await machineRows(layout, config);
 	if (rows.length === 0) {
 		notify(ctx, "omp-sync: no machines configured or discovered", "info");
 		return;
@@ -619,12 +730,8 @@ async function removeMachine(ctx: SyncContext, layout: Layout, raw: string): Pro
 }
 
 async function showMachines(ctx: SyncContext, layout: Layout): Promise<void> {
-	const loaded = loadConfig(layout.stateDir);
-	if (loaded.error) {
-		notify(ctx, `omp-sync: ${loaded.error}`, "warning");
-		return;
-	}
-	const rows = await machineRows(layout, loaded.config);
+	const config = await ensurePeerAliases(layout);
+	const rows = await machineRows(layout, config);
 	if (rows.length === 0) {
 		notify(ctx, "omp-sync: no machines yet; /sync setup or /sync add", "info");
 		return;
@@ -633,9 +740,7 @@ async function showMachines(ctx: SyncContext, layout: Layout): Promise<void> {
 }
 
 async function runSetup(ctx: SyncContext, layout: Layout): Promise<void> {
-	const loaded = loadConfig(layout.stateDir);
-	if (loaded.error) notify(ctx, `omp-sync: ${loaded.error}`, "warning");
-	const config = loaded.config;
+	const config = await ensurePeerAliases(layout);
 	if (ctx.hasUI === false || !ctx.ui.select || !ctx.ui.confirm || !ctx.ui.input) {
 		notify(
 			ctx,
@@ -673,7 +778,7 @@ async function runSetup(ctx: SyncContext, layout: Layout): Promise<void> {
 		const discovered = await discoveredMachines(port);
 		const candidates = discovered.filter(
 			(machine) =>
-				!config.peers.some((entry) => samePeer(entry, machine.address) || entry.toLowerCase() === machine.hostname.toLowerCase()) &&
+				!configuredEntryForMachine(config, machine) &&
 				!isIgnoredPeer(config.ignorePeers, machine.address, machine.hostname),
 		);
 		if (
@@ -685,7 +790,7 @@ async function runSetup(ctx: SyncContext, layout: Layout): Promise<void> {
 				false,
 			))
 		) {
-			for (const machine of candidates) next = addPeerConfig(next, machine.address);
+			for (const machine of candidates) next = addPeerConfig(next, machine.address, machine.hostname || machine.name);
 		}
 	}
 	try {
@@ -743,9 +848,10 @@ async function collectDashboardSnapshot(layout: Layout): Promise<DashboardSnapsh
 		if (response?.ok && Array.isArray(response.data)) conflictsList = response.data as DashboardConflict[];
 	}
 	const peers: DashboardPeer[] = [];
-	const seen = new Set<string>();
+	const matchedConfigured = new Set<string>();
 	for (const peer of live?.peers ?? []) {
-		const configured = config.peers.some((entry) => samePeer(entry, peer.address) || entry.toLowerCase() === peer.name.toLowerCase());
+		const configured = configuredEntryForLive(config, peer);
+		if (configured) matchedConfigured.add(configured);
 		peers.push({
 			name: peer.name,
 			address: peer.address,
@@ -754,16 +860,15 @@ async function collectDashboardSnapshot(layout: Layout): Promise<DashboardSnapsh
 			lastError: peer.lastError,
 			kind: configured ? "configured" : "auto",
 		});
-		seen.add(peer.address.toLowerCase());
-		seen.add(peer.name.toLowerCase());
 	}
 	for (const entry of config.peers) {
-		if (seen.has(entry.toLowerCase())) continue;
-		peers.push({ name: entry, address: entry, connected: false, lastSeen: 0, lastError: null, kind: "configured" });
-		seen.add(entry.toLowerCase());
+		if (matchedConfigured.has(entry)) continue;
+		const alias = config.peerNames[entry] ?? "";
+		peers.push({ name: alias, address: entry, connected: false, lastSeen: 0, lastError: null, kind: "configured" });
 	}
 	for (const entry of config.ignorePeers) {
-		peers.push({ name: entry, address: entry, connected: false, lastSeen: 0, lastError: null, kind: "ignored" });
+		const alias = config.peerNames[entry] ?? "";
+		peers.push({ name: alias, address: entry, connected: false, lastSeen: 0, lastError: null, kind: "ignored" });
 	}
 	const sync = live?.sync ?? { files: 0, bytes: 0, pending: 0, applied: 0, conflicts: 0 };
 	return {
@@ -794,6 +899,7 @@ async function openDashboard(ctx: SyncContext, layout: Layout): Promise<void> {
 		notify(ctx, `${summarize(live)}; dashboard needs the interactive TUI`, "info");
 		return;
 	}
+	await ensurePeerAliases(layout);
 	let action: string | undefined;
 	try {
 		action = await ctx.ui.custom<string | undefined>(async (ui, theme, _keybindings, done) => {
@@ -1007,7 +1113,7 @@ async function runCommand(ctx: SyncContext, args: string): Promise<void> {
 				notify(
 					ctx,
 					config.peers.length > 0
-						? `omp-sync: daemon not running; configured peers: ${config.peers.join(", ")}`
+						? `omp-sync: daemon not running; configured peers: ${config.peers.map((peer) => peerLabel(config, peer)).join(", ")}`
 						: "omp-sync: no peers known; /sync setup on both machines",
 					"info",
 				);
@@ -1016,7 +1122,7 @@ async function runCommand(ctx: SyncContext, args: string): Promise<void> {
 			notify(
 				ctx,
 				peers
-					.map((peer) => `${peer.name} ${peer.address} ${peer.connected ? "connected" : "disconnected"} last=${formatAge(peer.lastSeen)}${peer.lastError ? ` error=${peer.lastError}` : ""}`)
+					.map((peer) => `${peer.name} (${peer.address}) ${peer.connected ? "connected" : "disconnected"} last=${formatAge(peer.lastSeen)}${peer.lastError ? ` error=${peer.lastError}` : ""}`)
 					.join(" | "),
 				"info",
 			);
@@ -1134,6 +1240,7 @@ export default function ompSyncExtension(pi: SyncPi): void {
 		const layout = resolveLayout(process.env, os.homedir());
 		const loaded = loadConfig(layout.stateDir);
 		if (loaded.error) notify(ctx, `omp-sync: ${loaded.error}`, "warning");
+		void ensurePeerAliases(layout);
 		notifiedThisSession = false;
 		const report = async () => {
 			if (notifiedThisSession) return;

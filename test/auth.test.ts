@@ -414,6 +414,36 @@ fi`,
 		expect(await tailscale.isSameTailnetUser("100.64.0.4")).toBe(false);
 	});
 
+	test("resolves readable names from Tailscale DNS identity", async () => {
+		const status = JSON.stringify({
+			Self: { UserID: 42, HostName: "desktop", DNSName: "desktop.tail.ts.net.", TailscaleIPs: ["100.64.0.1"] },
+			Peer: {
+				p1: {
+					HostName: "Elan-Server",
+					DNSName: "elan-server.tail.ts.net.",
+					Online: true,
+					TailscaleIPs: ["100.64.0.7"],
+					UserID: 42,
+				},
+			},
+		});
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-sync-ts3-"));
+		const command = fakeTailscale(dir, `if [ "$1" = "status" ]; then cat <<'JSON'
+${status}
+JSON
+fi`);
+		const tailscale = new Tailscale({ command });
+		const parsed = parseStatus(JSON.parse(status));
+		expect(parsed?.peers[0]).toMatchObject({ hostname: "Elan-Server", name: "elan-server", dnsName: "elan-server.tail.ts.net" });
+		expect(await tailscale.identityForIp("100.64.0.7")).toEqual({ name: "elan-server", displayName: "Elan-Server" });
+		expect(await tailscale.identityForHost("Elan-Server")).toEqual({ name: "elan-server", displayName: "Elan-Server" });
+		expect(await tailscale.identityForHost("elan-server.tail.ts.net")).toEqual({ name: "elan-server", displayName: "Elan-Server" });
+		expect(await tailscale.findIp("elan-server")).toBe("100.64.0.7");
+		expect(await tailscale.discoverPeerEntries(38471)).toEqual([
+			{ hostname: "Elan-Server", name: "elan-server", address: "100.64.0.7:38471", ip: "100.64.0.7" },
+		]);
+	});
+
 	test("returns null when tailscale is missing", async () => {
 		const tailscale = new Tailscale({ command: "/nonexistent/tailscale" });
 		expect(await tailscale.status()).toBeNull();

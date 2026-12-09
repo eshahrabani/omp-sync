@@ -8,6 +8,8 @@ export interface SyncConfig {
 	bind: "auto" | "tailscale" | "loopback" | "all" | string;
 	discover: boolean;
 	peers: string[];
+	/** Display names keyed by peer address, for readable machine lists. */
+	peerNames: Record<string, string>;
 	ignorePeers: string[];
 	auth: "auto" | "tailscale" | "token";
 	autostart: boolean;
@@ -28,6 +30,7 @@ export function defaultConfig(): SyncConfig {
 		bind: "auto",
 		discover: true,
 		peers: [],
+		peerNames: {},
 		ignorePeers: [],
 		auth: "auto",
 		autostart: true,
@@ -60,6 +63,19 @@ function asStringArray(value: unknown): string[] {
 	return value.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim());
 }
 
+function asStringMap(value: unknown): Record<string, string> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	const out: Record<string, string> = {};
+	for (const [key, name] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof name !== "string") continue;
+		const trimmedKey = key.trim();
+		const trimmedName = name.trim();
+		if (trimmedKey !== "" && trimmedName !== "") out[trimmedKey] = trimmedName;
+		if (Object.keys(out).length >= 256) break;
+	}
+	return out;
+}
+
 /**
  * Normalize a possibly hand-edited JSON object into a SyncConfig. Unknown fields
  * are dropped; out-of-range values are clamped rather than rejected so a single
@@ -77,6 +93,7 @@ export function normalizeConfig(raw: unknown): SyncConfig {
 		bind,
 		discover: asBool(r.discover, base.discover),
 		peers: asStringArray(r.peers).slice(0, 128),
+		peerNames: asStringMap(r.peerNames),
 		ignorePeers: asStringArray(r.ignorePeers).slice(0, 128),
 		auth,
 		autostart: asBool(r.autostart, base.autostart),
